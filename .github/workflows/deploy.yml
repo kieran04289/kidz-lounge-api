@@ -21,3 +21,5 @@ jobs:
     with:
       role-arn: ${{ vars.DEMO_ROLE_ARN }}
       function-name: ${{ vars.DEMO_FUNCTION_NAME }}
+      # Kept stopped except before demos (clinic-platform clinics/demo.env).
+      db-instance: demo-db
