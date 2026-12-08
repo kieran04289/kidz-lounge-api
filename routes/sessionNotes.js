@@ -35,7 +35,7 @@ const { displayNameFor } = require('../lib/utils');
 const notes = require('../lib/sessionNotes');
 const { sessionKey, eiServiceFor, disciplinesOf } = require('./billing');
 const { providerCancelled } = require('../lib/missedBy');
-const { inOffice } = require('../lib/cancelReason');
+const { loadClosureMap, closedFor } = require('../lib/closures');
 const sessionCodes = require('../lib/sessionCodes');
 
 const MIGRATION = 'Session notes need the 2026-11-05 database update. It runs with the next deploy.';
@@ -81,11 +81,10 @@ async function eiSessionsFor(db, { month, provider, patientName, through = null,
   const today = through || clinicToday();
   const [appts, closures, ooo, providersRes] = await Promise.all([
     getMergedAppointments(db, { startDate: start, endDate: end < today ? end : today, provider, patientName }),
-    db.query('SELECT closure_date FROM "OfficeClosures" WHERE closure_date BETWEEN $1 AND $2', [start, end]),
+    loadClosureMap(db, start, end),
     getMergedOOO(db, { startDate: start, endDate: end, provider }),
     db.query('SELECT "Name", specialty FROM "Providers"'),
   ]);
-  const closed = new Set(closures.rows.map(c => day10(c.closure_date)));
   const mins = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + (m || 0); };
   // A session the provider cancelled counts as the provider being out
   // (lib/missedBy.js), like their time off: PA, no note.
@@ -93,7 +92,7 @@ async function eiSessionsFor(db, { month, provider, patientName, through = null,
     && mins(o.start_time) < mins(a.appointment_time) + (Number(a.duration) || 30) && mins(a.appointment_time) < mins(o.end_time));
   // An evaluation takes an evaluation report, not a session note.
   const real = appts.filter(a => a.appointment_status !== '*HOLD*' && !isHold(a.patient_name) && a.patient_name && a.provider && !a.is_eval
-    && !(closed.has(day10(a.appointment_date)) && inOffice(a.treatment_area)) && (includeOut || !out(a)));
+    && !closedFor(closures, a) && (includeOut || !out(a)));
   const names = [...new Set(real.map(a => a.patient_name))];
   const patients = names.length ? (await db.query('SELECT id, "Name", "Program" FROM "Patients" WHERE "Name" = ANY($1)', [names])).rows : [];
   const byName = Object.fromEntries(patients.map(p => [p.Name, p]));

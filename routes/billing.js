@@ -8,7 +8,7 @@ const { makeMarker, loadClosures } = require('../lib/billingMarks');
 const { unitTotals, TOTAL_COLUMNS } = require('../lib/billingTotals');
 const { featureOn } = require('../lib/features');
 const { computeMandates } = require('../lib/mandates');
-const { inOffice } = require('../lib/cancelReason');
+const { loadClosureMap, closedFor } = require('../lib/closures');
 // Positive-only cache, so the code works before a migration has run.
 const tableSeen = new Set();
 async function hasTable(db, name) {
@@ -263,20 +263,20 @@ async function eiHubSessions(db, month) {
   const [y, m] = month.split('-').map(Number);
   const end = `${month}-${pad(new Date(y, m, 0).getDate())}`;
   const today = clinicToday();
-  const [apptsAll, ooo, closuresRes, providersRes] = await Promise.all([
+  const [apptsAll, ooo, closures, providersRes] = await Promise.all([
     getMergedAppointments(db, { startDate: start, endDate: end }),
     getMergedOOO(db, { startDate: start, endDate: end }),
-    db.query('SELECT closure_date FROM "OfficeClosures" WHERE closure_date BETWEEN $1 AND $2', [start, end]),
+    loadClosureMap(db, start, end),
     db.query('SELECT "Name", specialty FROM "Providers"'),
   ]);
-  const closed = new Set(closuresRes.rows.map(c => day10(c.closure_date)));
   const specialty = Object.fromEntries(providersRes.rows.map(p => [p.Name, disciplinesOf(p.specialty)]));
   const providerOut = (a) => ooo.some(o => o.provider === a.provider && day10(o.ooo_date) === day10(a.appointment_date)
     && mins(o.start_time) < mins(a.appointment_time) + (Number(a.duration) || 30) && mins(a.appointment_time) < mins(o.end_time));
   const appts = apptsAll.filter(a => {
     const date = day10(a.appointment_date);
-    // An office closure only takes out sessions in the office (Oct 20 2026).
-    return date < today && !(closed.has(date) && inOffice(a.treatment_area))
+    // An office closure only takes out sessions in the office (Oct 20 2026),
+    // and on a part-day closure only those wholly inside it (Dec 2026).
+    return date < today && !closedFor(closures, a)
       && a.appointment_status !== '*HOLD*' && !isHold(a.patient_name)
       && a.appointment_status !== 'Canceled' && a.appointment_status !== 'No Show'
       && !providerOut(a);

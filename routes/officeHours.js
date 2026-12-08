@@ -2,6 +2,11 @@ const { json } = require('../lib/http');
 const { canAdminister } = require('../lib/roles');
 const { hasChangesTable, loadChangesByProvider, scheduleForDate, scheduleChangeProblem, saveChangeDays, insertScheduleChange } = require('../lib/scheduleChanges');
 
+const { loadClosureMap, isPartial } = require('../lib/closures');
+
+// Minutes past midnight -> "HH:MM".
+const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 // "09:00" (from a browser time input) and "09:00:00" (from a Postgres TIME
@@ -71,8 +76,7 @@ async function handle({ path, method, qs, body, db, currentUser }) {
 
     const officeHoursRes = await db.query('SELECT weekday FROM "OfficeHours"');
     const openWeekdays = new Set(officeHoursRes.rows.map(r => r.weekday));
-    const closuresRes = await db.query('SELECT closure_date, reason FROM "OfficeClosures" WHERE closure_date BETWEEN $1 AND $2', [start, end]);
-    const closureByDate = Object.fromEntries(closuresRes.rows.map(r => [r.closure_date, r.reason]));
+    const closureByDate = await loadClosureMap(db, start, end);
 
     const closedDates = [];
     let cursor = new Date(start + 'T00:00:00');
@@ -80,8 +84,14 @@ async function handle({ path, method, qs, body, db, currentUser }) {
     while (cursor <= last) {
       const dateStr = cursor.toISOString().slice(0, 10);
       const weekday = cursor.getDay();
-      if (closureByDate[dateStr] !== undefined) {
-        closedDates.push({ date: dateStr, reason: closureByDate[dateStr] || 'Office closed' });
+      const closure = closureByDate[dateStr];
+      if (closure && isPartial(closure) && openWeekdays.has(weekday)) {
+        // Part of the day only (Dec 2026): start_time / end_time ("HH:MM").
+        // The schedule shades just those hours and flags in-office sessions
+        // that overlap them.
+        closedDates.push({ date: dateStr, reason: closure.reason || 'Office closed', start_time: hhmm(closure.start), end_time: hhmm(closure.end) });
+      } else if (closure) {
+        closedDates.push({ date: dateStr, reason: closure.reason || 'Office closed' });
       } else if (!openWeekdays.has(weekday)) {
         closedDates.push({ date: dateStr, reason: 'Office closed' });
       }
@@ -130,12 +140,23 @@ async function handle({ path, method, qs, body, db, currentUser }) {
     if (!canAdminister(currentUser)) return json(403, { error: 'Admin access required.' });
     const { closure_date, reason } = body;
     if (!closure_date) return json(400, { error: 'closure_date is required.' });
+    // Part of the day only (Dec 2026): both times, or neither for all day.
+    const startTime = body.start_time || null;
+    const endTime = body.end_time || null;
+    if (!!startTime !== !!endTime) return json(400, { error: 'Enter both a from and a to time, or neither for the whole day.' });
+    const timeOk = (t) => /^\d{2}:\d{2}(:\d{2})?$/.test(t);
+    if (startTime && (!timeOk(startTime) || !timeOk(endTime))) return json(400, { error: 'Times must look like 13:00.' });
+    if (startTime && toMinutes(startTime) >= toMinutes(endTime)) return json(400, { error: 'The from time must be before the to time.' });
+    const dupe = await db.query('SELECT 1 FROM "OfficeClosures" WHERE closure_date=$1', [closure_date]);
+    if (dupe.rows.length) return json(409, { error: 'That date already has a closure. Remove it first to change it.' });
     // Holiday (H on the billing sheet) or emergency closure (Z).
     const closureType = body.closure_type === 'emergency' ? 'emergency' : 'holiday';
     const hasType = (await db.query(`SELECT 1 FROM information_schema.columns WHERE table_name='OfficeClosures' AND column_name='closure_type'`)).rows.length > 0;
-    const closureRes = hasType
-      ? await db.query('INSERT INTO "OfficeClosures" (closure_date, reason, closure_type) VALUES ($1,$2,$3) RETURNING *', [closure_date, reason || null, closureType])
-      : await db.query('INSERT INTO "OfficeClosures" (closure_date, reason) VALUES ($1,$2) RETURNING *', [closure_date, reason || null]);
+    const closureRes = startTime
+      ? await db.query('INSERT INTO "OfficeClosures" (closure_date, reason, closure_type, start_time, end_time) VALUES ($1,$2,$3,$4,$5) RETURNING *', [closure_date, reason || null, closureType, startTime, endTime])
+      : hasType
+        ? await db.query('INSERT INTO "OfficeClosures" (closure_date, reason, closure_type) VALUES ($1,$2,$3) RETURNING *', [closure_date, reason || null, closureType])
+        : await db.query('INSERT INTO "OfficeClosures" (closure_date, reason) VALUES ($1,$2) RETURNING *', [closure_date, reason || null]);
     return json(201, closureRes.rows[0]);
   }
 
